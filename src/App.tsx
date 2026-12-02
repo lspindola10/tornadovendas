@@ -10,6 +10,7 @@ import UserManagement from './components/UserManagement';
 import { useAuth } from './lib/AuthContext';
 import { Client, INITIAL_CLIENTS, PLANS, ClientStatus } from './types';
 import { sendClientToIxc, checkClientInIxc } from './lib/ixcService';
+import { notifyNewClientPush } from './lib/pushService';
 import { db, collection, doc, onSnapshot, setDoc, deleteDoc, updateDoc, query, orderBy, handleFirestoreError, OperationType } from './lib/firebase';
 import { Info, CheckCircle2, AlertTriangle, Users, Monitor, ShieldCheck, HelpCircle, Activity, ServerCrash, X, Calendar, MapPin, Eye, ExternalLink, Check, Copy, LogOut, UserPlus, RefreshCw, Edit, Trash2 } from 'lucide-react';
 
@@ -50,11 +51,6 @@ export default function App() {
 
   // Sincronização em Tempo Real com Firestore
   useEffect(() => {
-    // Solicita permissão para notificações do sistema (desktop/mobile)
-    if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
-    }
-
     const params = new URLSearchParams(window.location.search);
     const isCustomerMode = params.get('mode') === 'cliente' || params.get('portal') === 'true';
     if (isCustomerMode) {
@@ -113,6 +109,18 @@ export default function App() {
         const newClients = list.filter((c) => !previousIds.has(c.id));
 
         if (newClients.length > 0) {
+          // Verifica se Web Push já está ativo neste dispositivo para evitar notificação duplicada
+          let hasActiveWebPush = false;
+          if ('serviceWorker' in navigator) {
+            try {
+              const reg = await navigator.serviceWorker.getRegistration('/');
+              const sub = reg ? await reg.pushManager.getSubscription() : null;
+              hasActiveWebPush = Boolean(sub);
+            } catch {
+              hasActiveWebPush = false;
+            }
+          }
+
           newClients.forEach((newC) => {
             playNotificationSound();
             const planInfo = PLANS.find((p) => p.id === newC.planId);
@@ -120,11 +128,11 @@ export default function App() {
             
             triggerToast(mensagem, 'success');
 
-            // Dispara a Notificação Nativa do Computador se tiver permissão
-            if ('Notification' in window && Notification.permission === 'granted') {
+            // Fallback local caso o Web Push ainda não esteja ativo neste dispositivo
+            if (!hasActiveWebPush && 'Notification' in window && Notification.permission === 'granted') {
               new Notification('Tornado Fibra - Novo Cadastro!', {
                 body: `O cliente "${newC.name}" solicitou o plano de ${planInfo?.speed || 'Internet'}. Verifique o painel para agendar a instalação!`,
-                requireInteraction: true // A notificação fica na tela até ser fechada ou clicada
+                requireInteraction: true
               });
             }
           });
@@ -145,6 +153,41 @@ export default function App() {
       unsubscribe();
     };
   }, [currentUser]);
+
+  // Abre automaticamente a ficha do cliente ao clicar na notificação Push (app fechado ou em segundo plano)
+  useEffect(() => {
+    if (isSharedPortal || clients.length === 0) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const openClientId = params.get('openClient');
+    if (openClientId) {
+      const target = clients.find((c) => c.id === openClientId);
+      if (target) {
+        setViewMode('admin');
+        setNotificationClient(target);
+        setModalIxcError(null);
+      }
+      params.delete('openClient');
+      const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OPEN_CLIENT_NOTIFICATION' && event.data?.clientId) {
+        const target = clients.find((c) => c.id === event.data.clientId);
+        if (target) {
+          setViewMode('admin');
+          setNotificationClient(target);
+          setModalIxcError(null);
+        }
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+      return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    }
+  }, [clients, isSharedPortal]);
 
   // Consulta automática no IXC se o cliente da notificação já possui cadastro no ERP
   useEffect(() => {
@@ -284,6 +327,8 @@ export default function App() {
         isNewNotification: true
       };
       await setDoc(docRef, clientWithProps);
+      // Dispara notificação Push em segundo plano para todos os PCs e celulares da equipe
+      void notifyNewClientPush(clientWithProps.id);
       triggerToast(`Olá ${newClient.name}! Sua solicitação de banda larga Fibra foi enviada para o faturamento!`, 'success');
     } catch (error: any) {
       console.error("Erro ao salvar cadastro do cliente:", error);
@@ -409,7 +454,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-950 font-sans flex flex-col" id="app-root-container">
       
       {/* Top Navbar Header */}
-      <Header clientCount={clients.length} totalMrr={calculateMrr()} isAdmin={!isSharedPortal} />
+      <Header clientCount={clients.length} totalMrr={calculateMrr()} isAdmin={!isSharedPortal} onNotify={triggerToast} />
 
       {/* Top Navigation Bar do ERP */}
       {!isSharedPortal && (

@@ -2,14 +2,16 @@ import { useState, useEffect } from 'react';
 import { Wifi, Router, Clock, Database, Check, LogOut, ShieldCheck, Lock, PhoneCall } from 'lucide-react';
 import logoImg from '../assets/logo.png';
 import { useAuth } from '../lib/AuthContext';
+import PushNotificationButton from './PushNotificationButton';
 
 interface HeaderProps {
   clientCount: number;
   totalMrr: number;
   isAdmin?: boolean;
+  onNotify?: (text: string, type?: 'success' | 'info' | 'danger') => void;
 }
 
-export default function Header({ clientCount, totalMrr, isAdmin = true }: HeaderProps) {
+export default function Header({ clientCount, totalMrr, isAdmin = true, onNotify }: HeaderProps) {
   const [time, setTime] = useState<string>('');
   const { appUser, logout } = useAuth();
 
@@ -136,8 +138,10 @@ export default function Header({ clientCount, totalMrr, isAdmin = true }: Header
               </div>
             </div>
 
-            {/* Informações do Usuário e Botão de Sair */}
-            <div className="flex items-center gap-3 pl-0 lg:pl-3 lg:border-l border-[#1E293B]">
+            {/* Informações do Usuário, Push e Botão de Sair */}
+            <div className="flex items-center gap-2.5 sm:gap-3 pl-0 lg:pl-3 lg:border-l border-[#1E293B]">
+              <PushNotificationButton onNotify={onNotify} />
+
               {appUser && (
                 <>
                   <div className="text-right hidden sm:block text-xs">

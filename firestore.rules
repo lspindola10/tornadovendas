@@ -1,26 +1,276 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: clients
+// Document ID: {clientId} (e.g., cl-cust-<timestamp> or cl-<timestamp>)
+// Fields:
+//   - id: string (optional on legacy docs, must match clientId, 1-100 chars, immutable once set)
+//   - name: string (required, 1-150 chars) - Subscriber full name
+//   - cpf: string (required, 11-20 chars) - Subscriber CPF document
+//   - phone: string (required, 8-30 chars) - Contact phone / WhatsApp
+//   - email: string (required, 3-150 chars) - Billing/contact email
+//   - cep: string (required, 8-15 chars) - Postal code
+//   - address: string (required, 1-200 chars) - Street address
+//   - number: string (required, 1-30 chars) - House/apartment number
+//   - neighborhood: string (required, 1-120 chars) - Neighborhood
+//   - city: string (required, 0-120 chars) - City / State
+//   - planId: string (required, enum: '100M', '300M', '500M', '600M', '1G')
+//   - dueDate: int (required, enum: 5, 10, 15, 20, 25) - Monthly billing due day
+//   - status: string (required, enum: 'Ativo', 'Pendente', 'Bloqueado')
+//   - additionalServices: list<string> (optional, max 10 items, each <= 100 chars)
+//   - createdAt: string (required, ISO 8601 date string, immutable)
+//   - selfRegistered: bool (optional) - True when submitted via public CustomerPortal
+//   - isNewNotification: bool (optional) - ERP notification flag
+//   - naturalidade: string (optional/nullable, <= 120 chars)
+//   - birthDate: string (optional/nullable, <= 30 chars)
+//   - fatherName: string (optional/nullable, <= 150 chars)
+//   - motherName: string (optional/nullable, <= 150 chars)
+//   - addressReference: string (optional/nullable, <= 300 chars)
+//   - registeredBy: string (optional/nullable, <= 120 chars) - ERP staff name
+//   - ixcId: string (optional/nullable, <= 50 chars) - Linked IXC Soft customer ID
+//   - ixcStatus: string (optional/nullable, <= 100 chars) - IXC sync status label
+//   - pushNotifiedAt: string (optional/nullable, <= 40 chars) - Set by backend /api/push.ts
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - id: string (required, must equal userId, 1-128 chars, immutable)
+//   - email: string (required, 1-150 chars) - Email or ERP login username
+//   - name: string (required, 1-120 chars) - Employee full name
+//   - role: string (required, enum: 'admin', 'employee')
+//   - status: string (required, enum: 'pending', 'approved', 'rejected')
+//   - createdAt: string (required, ISO 8601 date string, immutable)
+//
+// Collection: push_subscriptions
+// Document ID: {subId} (SHA-256 prefix of Web Push endpoint)
+// Access: Backend-only via Firebase Admin SDK (/api/push.ts). All client reads/writes denied.
+// Fields (managed exclusively by server):
+//   - endpoint, keys { p256dh, auth }, userId, userName, userEmail, role, deviceInfo, updatedAt
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Regras para a base de clientes
-    match /clients/{clientId} {
-      // Qualquer pessoa na internet pode CRIAR um cadastro novo pelo link de autoatendimento
-      allow create: if true;
-      
-      // Mas APENAS usuários logados no ERP (com senha) podem LER, EDITAR ou DELETAR os clientes
-      allow read, update, delete: if request.auth != null;
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
     }
-    
-    // Regras para gestão da equipe de funcionários
+
+    // Check if the authenticated user owns the document by userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user is the bootstrapped Master Admin
+    function isMasterAdmin() {
+      return isAuthenticated() &&
+             request.auth.token.email == 'leo.alves.spindola@gmail.com';
+    }
+
+    // Verify uid field hasn't been tampered with on create (if used)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update (if used)
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate optional (or nullable) string field length
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
+    // Validate optional boolean field
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    // Validate ISO 8601 date string format
+    function isValidIsoDateString(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 10 &&
+             dateStr.size() <= 40 &&
+             dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    // Validate a single element of additionalServices list (type + length bound)
+    function isValidServiceItem(list, idx) {
+      return list.size() <= idx ||
+             (list[idx] is string && list[idx].size() <= 100);
+    }
+
+    // Validate additionalServices list (bounded size and bounded string items)
+    function isValidAdditionalServices(data) {
+      return !('additionalServices' in data) ||
+             (data.additionalServices is list &&
+              data.additionalServices.size() <= 10 &&
+              isValidServiceItem(data.additionalServices, 0) &&
+              isValidServiceItem(data.additionalServices, 1) &&
+              isValidServiceItem(data.additionalServices, 2) &&
+              isValidServiceItem(data.additionalServices, 3) &&
+              isValidServiceItem(data.additionalServices, 4) &&
+              isValidServiceItem(data.additionalServices, 5) &&
+              isValidServiceItem(data.additionalServices, 6) &&
+              isValidServiceItem(data.additionalServices, 7) &&
+              isValidServiceItem(data.additionalServices, 8) &&
+              isValidServiceItem(data.additionalServices, 9));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidClient(data, clientId) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'cpf', 'phone', 'email', 'cep', 'address',
+               'number', 'neighborhood', 'city', 'planId', 'dueDate', 'status',
+               'additionalServices', 'createdAt', 'selfRegistered',
+               'isNewNotification', 'naturalidade', 'birthDate', 'fatherName',
+               'motherName', 'addressReference', 'registeredBy', 'ixcId',
+               'ixcStatus', 'pushNotifiedAt'
+             ]) &&
+             hasRequiredFields([
+               'name', 'cpf', 'phone', 'email', 'cep', 'address', 'number',
+               'neighborhood', 'city', 'planId', 'dueDate', 'status', 'createdAt'
+             ]) &&
+             (!('id' in data) || (data.id is string && data.id == clientId && data.id.size() >= 1 && data.id.size() <= 100)) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+             data.cpf is string && data.cpf.size() >= 11 && data.cpf.size() <= 20 &&
+             data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 30 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+             data.cep is string && data.cep.size() >= 8 && data.cep.size() <= 15 &&
+             data.address is string && data.address.size() >= 1 && data.address.size() <= 200 &&
+             data.number is string && data.number.size() >= 1 && data.number.size() <= 30 &&
+             data.neighborhood is string && data.neighborhood.size() >= 1 && data.neighborhood.size() <= 120 &&
+             data.city is string && data.city.size() <= 120 &&
+             data.planId in ['100M', '300M', '500M', '600M', '1G'] &&
+             data.dueDate is int && data.dueDate in [5, 10, 15, 20, 25] &&
+             data.status in ['Ativo', 'Pendente', 'Bloqueado'] &&
+             isValidAdditionalServices(data) &&
+             isValidIsoDateString(data.createdAt) &&
+             isValidOptionalBool(data, 'selfRegistered') &&
+             isValidOptionalBool(data, 'isNewNotification') &&
+             isValidOptionalString(data, 'naturalidade', 0, 120) &&
+             isValidOptionalString(data, 'birthDate', 0, 30) &&
+             isValidOptionalString(data, 'fatherName', 0, 150) &&
+             isValidOptionalString(data, 'motherName', 0, 150) &&
+             isValidOptionalString(data, 'addressReference', 0, 300) &&
+             isValidOptionalString(data, 'registeredBy', 0, 120) &&
+             isValidOptionalString(data, 'ixcId', 0, 50) &&
+             isValidOptionalString(data, 'ixcStatus', 0, 100) &&
+             isValidOptionalString(data, 'pushNotifiedAt', 0, 40);
+    }
+
+    function isValidPublicSelfRegistration(data, clientId) {
+      return isValidClient(data, clientId) &&
+             data.status == 'Pendente' &&
+             'selfRegistered' in data && data.selfRegistered == true &&
+             'isNewNotification' in data && data.isNewNotification == true &&
+             !('ixcId' in data) &&
+             !('registeredBy' in data) &&
+             !('pushNotifiedAt' in data);
+    }
+
+    function isValidUser(data, userId) {
+      return hasOnlyAllowedFields(['id', 'email', 'name', 'role', 'status', 'createdAt']) &&
+             hasRequiredFields(['id', 'email', 'name', 'role', 'status', 'createdAt']) &&
+             data.id is string && data.id == userId && data.id.size() >= 1 && data.id.size() <= 128 &&
+             data.email is string && data.email.size() >= 1 && data.email.size() <= 150 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.role in ['admin', 'employee'] &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             isValidIsoDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Base de clientes (autoatendimento público + gestão ERP autenticada)
+    match /clients/{clientId} {
+      // Leitura: apenas usuários autenticados no painel ERP
+      allow read: if isAuthenticated();
+
+      // Criação:
+      // - Usuários autenticados no ERP podem criar qualquer ficha válida
+      // - Clientes não autenticados (CustomerPortal) podem criar apenas solicitações válidas de autoatendimento
+      allow create: if (isAuthenticated() && isValidClient(request.resource.data, clientId)) ||
+                       isValidPublicSelfRegistration(request.resource.data, clientId);
+
+      // Edição: apenas usuários autenticados no ERP, validando schema e protegendo campos imutáveis
+      allow update: if isAuthenticated() &&
+                       isValidClient(request.resource.data, clientId) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       (!('id' in resource.data) || !('id' in request.resource.data) || request.resource.data.id == resource.data.id);
+
+      // Exclusão: apenas usuários autenticados no ERP
+      allow delete: if isAuthenticated();
+    }
+
+    // Gestão da equipe de funcionários
     match /users/{userId} {
-      // LEITURA: O funcionário só pode ler a própria ficha (para saber se foi aprovado). Você pode ler todas.
-      allow read: if request.auth != null && (request.auth.uid == userId || request.auth.token.email == 'leo.alves.spindola@gmail.com');
-      
-      // CRIAÇÃO: O funcionário só pode criar a própria ficha ao se cadastrar
-      allow create: if request.auth != null && request.auth.uid == userId;
-      
-      // GERENCIAMENTO (Edição e Exclusão): APENAS VOCÊ pode aprovar, bloquear ou deletar funcionários
-      allow update, delete: if request.auth != null && request.auth.token.email == 'leo.alves.spindola@gmail.com';
+      // Leitura: funcionário lê apenas a própria ficha; admin master lê todas
+      allow read: if isOwner(userId) || isMasterAdmin();
+
+      // Criação:
+      // - Funcionário cria apenas a própria ficha obrigatoriamente como employee/pending (impede escalação de privilégios)
+      // - Admin master pode criar a própria ficha ou novos usuários pelo painel UserManagement
+      allow create: if isValidUser(request.resource.data, userId) &&
+                       ((isOwner(userId) &&
+                         request.resource.data.role == 'employee' &&
+                         request.resource.data.status == 'pending') ||
+                        isMasterAdmin());
+
+      // Edição: apenas o admin master pode aprovar, bloquear ou alterar perfis
+      allow update: if isMasterAdmin() &&
+                       isValidUser(request.resource.data, userId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdAt']);
+
+      // Exclusão: apenas o admin master
+      allow delete: if isMasterAdmin();
+    }
+
+    // Inscrições de Web Push (lidas e gravadas EXCLUSIVAMENTE pelo backend /api/push.ts via Firebase Admin SDK)
+    match /push_subscriptions/{subId} {
+      allow read, write: if false;
+    }
+
+    // Default deny para quaisquer outras coleções ou subcoleções não mapeadas
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
